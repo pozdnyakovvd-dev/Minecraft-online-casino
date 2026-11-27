@@ -3,12 +3,82 @@
 
 import json
 import os
+import re
 import secrets
+import sqlite3
 import time
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
-import bot as bank
+
+def load_local_env():
+    try:
+        with open(".env", encoding="utf-8") as env_file:
+            for line in env_file:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+    except FileNotFoundError:
+        pass
+
+
+load_local_env()
+
+DATA_DIR = os.path.abspath(os.environ.get("DATA_DIR") or os.path.join(os.getcwd(), "data"))
+CONFIGURED_DB_PATH = os.environ.get("BANK_DB_PATH", "bank.sqlite3").strip() or "bank.sqlite3"
+if os.path.isabs(CONFIGURED_DB_PATH):
+    requested_db_path = os.path.normpath(CONFIGURED_DB_PATH)
+    app_dir = os.path.abspath(os.getcwd())
+    if os.path.commonpath((DATA_DIR, requested_db_path)) == DATA_DIR and requested_db_path != DATA_DIR:
+        DB_PATH = requested_db_path
+    elif os.path.commonpath((app_dir, requested_db_path)) == app_dir:
+        DB_PATH = os.path.join(DATA_DIR, os.path.relpath(requested_db_path, app_dir))
+    else:
+        DB_PATH = requested_db_path
+else:
+    DB_PATH = os.path.join(DATA_DIR, CONFIGURED_DB_PATH)
+
+MAX_AMOUNT = 2_147_483_647
+MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
+
+
+@contextmanager
+def db():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def parse_amount(value):
+    if not re.fullmatch(r"[0-9]{1,10}", value):
+        raise ValueError("Введи целое положительное число АР не длиннее 10 цифр.")
+    amount = int(value)
+    if amount <= 0 or amount > MAX_AMOUNT:
+        raise ValueError(f"Сумма должна быть от 1 до {MAX_AMOUNT} АР.")
+    return amount
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def user_player(tid):
+    with db() as c:
+        return c.execute("""SELECT p.* FROM telegram_users t
+            JOIN players p ON p.id=t.player_id WHERE t.telegram_id=?""", (tid,)).fetchone()
 
 TOKEN = os.environ.get("CASINO_TELEGRAM_BOT_TOKEN", "").strip()
 if not TOKEN:
@@ -16,7 +86,7 @@ if not TOKEN:
 
 API = f"https://api.telegram.org/bot{TOKEN}/"
 WIN_CHANCE_PERCENT = 47
-MAX_BET = bank.MAX_AMOUNT // 2
+MAX_BET = MAX_AMOUNT // 2
 
 
 def api(method, payload=None):
@@ -34,8 +104,13 @@ def send(chat_id, text):
 
 
 def init_db():
-    bank.init_db()
-    with bank.db() as c:
+    with db() as c:
+        tables = {row["name"] for row in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if not {"players", "telegram_users", "cards", "ledger", "withdrawal_requests"}.issubset(tables):
+            raise SystemExit(
+                "Bank tables not found. Set BANK_DB_PATH to the same persistent SQLite database used by bot.py."
+            )
         c.execute("""CREATE TABLE IF NOT EXISTS casino_wallets (
             player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
             balance INTEGER NOT NULL DEFAULT 0 CHECK(balance >= 0)
@@ -58,12 +133,12 @@ def init_db():
 def process_money_action(update_id, tid, action, raw_amount):
     """Apply deposit, withdrawal, or bet once, atomically with its audit record."""
     try:
-        amount = bank.parse_amount(raw_amount)
+        amount = parse_amount(raw_amount)
     except ValueError as exc:
         return str(exc)
     if action == "bet" and amount > MAX_BET:
         return f"Максимальная ставка — {MAX_BET} АР."
-    with bank.db() as c:
+    with db() as c:
         c.execute("BEGIN IMMEDIATE")
         if c.execute("SELECT 1 FROM casino_updates WHERE update_id=?", (update_id,)).fetchone():
             return None
@@ -71,7 +146,7 @@ def process_money_action(update_id, tid, action, raw_amount):
             JOIN players p ON p.id=t.player_id WHERE t.telegram_id=?""", (tid,)).fetchone()
         if not player:
             return "Сначала привяжи аккаунт в банковском боте командой /start."
-        stamp = bank.now()
+        stamp = now()
         wallet = c.execute("SELECT balance FROM casino_wallets WHERE player_id=?", (player["id"],)).fetchone()
         wallet_balance = int(wallet["balance"]) if wallet else 0
         won = action == "bet" and secrets.randbelow(100) < WIN_CHANCE_PERCENT
@@ -115,7 +190,7 @@ def process_money_action(update_id, tid, action, raw_amount):
                 VALUES('casino_withdraw',?,?,?,?,?,?)""",
                 (player["id"], target["id"], amount, tid, "Вывод с баланса казино", stamp))
 
-        if new_balance > bank.MAX_SQLITE_INTEGER:
+        if new_balance > MAX_SQLITE_INTEGER:
             c.rollback()
             return "Баланс казино достиг технического лимита."
         c.execute("""INSERT INTO casino_wallets(player_id,balance) VALUES(?,?)
@@ -133,10 +208,10 @@ def process_money_action(update_id, tid, action, raw_amount):
 
 
 def wallet_balance(tid):
-    player = bank.user_player(tid)
+    player = user_player(tid)
     if not player:
         return None
-    with bank.db() as c:
+    with db() as c:
         row = c.execute("SELECT balance FROM casino_wallets WHERE player_id=?", (player["id"],)).fetchone()
     return int(row["balance"]) if row else 0
 
@@ -151,7 +226,7 @@ def handle(update):
     if not tid:
         return
     if text in ("/start", "/help"):
-        player = bank.user_player(tid)
+        player = user_player(tid)
         if not player:
             send(chat_id, "🎰 Казино Minecraft\nСначала привяжи аккаунт в банковском боте командой /start.")
         else:
@@ -165,7 +240,7 @@ def handle(update):
     if command in ("/bet", "/deposit", "/withdraw"):
         parts = text.split()
         action = command[1:]
-        limit = MAX_BET if action == "bet" else bank.MAX_AMOUNT
+        limit = MAX_BET if action == "bet" else MAX_AMOUNT
         if len(parts) != 2:
             send(chat_id, f"Формат: /{action} СУММА (1–{limit} АР).")
             return
@@ -179,7 +254,7 @@ def handle(update):
 def main():
     init_db()
     offset = 0
-    print(f"Minecraft casino bot is polling. Shared SQLite database: {os.path.abspath(bank.DB_PATH)}")
+    print(f"Minecraft casino bot is polling. Shared SQLite database: {os.path.abspath(DB_PATH)}")
     while True:
         try:
             updates = api("getUpdates", {"offset": offset, "timeout": 30,
